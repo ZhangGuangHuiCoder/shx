@@ -1,5 +1,7 @@
 import { systemLocale, type Locale } from "@/shared/i18n";
 
+export type CloseAction = "ask" | "quit" | "background";
+
 export interface Settings {
   /** 匹配任一规则的文件双击时用编辑器打开。 */
   editRules: string[];
@@ -21,8 +23,8 @@ export interface Settings {
   commonUsernames: string[];
   /** 打开本地终端后自动执行的一条命令，空则不执行。 */
   localStartupCommand: string;
-  /** 关闭窗口时询问退出还是后台运行，即使没有会话。 */
-  askOnClose: boolean;
+  /** 关闭窗口（含托盘“退出”）时的处置：ask 每次询问，quit 退出，background 后台运行。 */
+  closeAction: CloseAction;
   theme: "dark" | "light" | "auto";
   font: "builtin" | "system";
   /** 自定义快捷键：动作 id → accelerator，只存改过的项。 */
@@ -87,7 +89,7 @@ export function defaultSettings(): Settings {
     favoriteCommands: [],
     commonUsernames: [...DEFAULT_COMMON_USERNAMES],
     localStartupCommand: "",
-    askOnClose: true,
+    closeAction: "ask",
     language: systemLocale(),
     theme: "dark",
     font: "builtin",

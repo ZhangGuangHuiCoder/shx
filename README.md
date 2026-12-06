@@ -51,15 +51,15 @@ Downloaded updates are verified against the public key built into the app.
 
 ## Build
 
-Requires Node ≥ 20.19, pnpm and stable Rust.
+Requires Bun and stable Rust.
 
 ```bash
-pnpm install
-pnpm tauri dev
-pnpm tauri build
+bun install
+bun run tauri dev
+bun run tauri build
 ```
 
-To release, run `pnpm release`: it bumps the patch version and pushes the tag, and
+To release, run `bun run release`: it bumps the patch version and pushes the tag, and
 [release.yml](.github/workflows/release.yml) builds, signs and publishes the installers. The
 repository needs the `TAURI_SIGNING_PRIVATE_KEY` secret. Back up that key: without it, installed
 copies can no longer be updated.

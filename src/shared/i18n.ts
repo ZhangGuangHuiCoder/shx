@@ -37,7 +37,8 @@ const zh = {
   "app.quitOk": "断开并退出",
   "app.quitPlain": "退出",
   "app.quitBackground": "后台运行",
-  "menu.askOnClose": "关闭时询问",
+  "menu.closeAction": "关闭窗口时",
+  "settings.closeAsk": "每次询问",
 
   "update.checking": "正在检查更新…",
   "update.upToDate": "已是最新版本（{version}）",
@@ -622,7 +623,8 @@ const en: Record<MessageKey, string> = {
   "app.quitOk": "Disconnect and Quit",
   "app.quitPlain": "Quit",
   "app.quitBackground": "Run in Background",
-  "menu.askOnClose": "Ask on Close",
+  "menu.closeAction": "When Closing the Window",
+  "settings.closeAsk": "Ask Every Time",
 
   "update.checking": "Checking for updates…",
   "update.upToDate": "Shell Xplore {version} is up to date",

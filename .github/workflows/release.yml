@@ -26,26 +26,23 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: oven-sh/setup-bun@v2
         with:
-          version: 12
-      - uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
+          bun-version: latest
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust-targets }}
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - run: pnpm install --no-frozen-lockfile
+      - run: bun install --no-frozen-lockfile
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tauriScript: pnpm tauri
+          tauriScript: bun run tauri
           tagName: ${{ github.ref_name }}
           releaseName: Shell Xplore ${{ github.ref_name }}
           # 先存为草稿，两个平台都上传后再公开。

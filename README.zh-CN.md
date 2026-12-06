@@ -32,15 +32,15 @@ Shell Xplore 是一款桌面 SSH 客户端，把与远程主机相关的操作�
 
 ## 构建
 
-依赖 Node ≥ 20.19、pnpm 和 Rust 稳定版。
+依赖 Bun 和 Rust 稳定版。
 
 ```bash
-pnpm install
-pnpm tauri dev
-pnpm tauri build
+bun install
+bun run tauri dev
+bun run tauri build
 ```
 
-发布新版本运行 `pnpm release`：升级补丁版本号并推送标签，由
+发布新版本运行 `bun run release`：升级补丁版本号并推送标签，由
 [release.yml](.github/workflows/release.yml) 构建、签名并发布安装包。仓库 Secrets 需配置
 `TAURI_SIGNING_PRIVATE_KEY`。请妥善备份私钥：一旦丢失，已安装的应用将无法更新。
 

@@ -61,6 +61,13 @@ const FONTS: [Settings["font"], MessageKey][] = [
   ["system", "font.system"],
 ];
 
+/** 关闭窗口的处置方式，与设置 closeAction 对应。 */
+const CLOSE_ACTIONS: [Settings["closeAction"], MessageKey][] = [
+  ["ask", "settings.closeAsk"],
+  ["background", "app.quitBackground"],
+  ["quit", "app.quitPlain"],
+];
+
 const SEPARATOR: MenuNode = { type: "separator" };
 const native = (item: PredefinedMenuItemOptions["item"], label?: string): MenuNode => ({ type: "native", item, label });
 
@@ -75,7 +82,7 @@ export function appMenu(): TopMenu[] {
   /** 单选设置：当前值打勾。 */
   const choices = <K extends keyof Settings>(key: K, options: [Settings[K], string][]): MenuNode[] =>
     options.map(([value, label]) => ({ type: "check", label, checked: () => settings[key] === value, action: () => (settings[key] = value) }));
-  const toggle = (key: "showHidden" | "showFiles" | "showStatusBar" | "askOnClose", label: MessageKey): MenuNode => ({
+  const toggle = (key: "showHidden" | "showFiles" | "showStatusBar", label: MessageKey): MenuNode => ({
     type: "check",
     label: t(label),
     checked: () => settings[key],
@@ -146,7 +153,12 @@ export function appMenu(): TopMenu[] {
       SEPARATOR,
       toggle("showStatusBar", "menu.showStatusBar"),
       SEPARATOR,
-      toggle("askOnClose", "menu.askOnClose"),
+      {
+        // 关闭窗口时：每次询问，或记住上次的选择（退出 / 后台运行）。
+        type: "submenu",
+        label: t("menu.closeAction"),
+        items: choices("closeAction", CLOSE_ACTIONS.map(([value, label]) => [value, t(label)])),
+      },
       SEPARATOR,
       termFontSize,
       { type: "submenu", label: t("menu.font"), items: choices("font", FONTS.map(([value, label]) => [value, t(label)])) },

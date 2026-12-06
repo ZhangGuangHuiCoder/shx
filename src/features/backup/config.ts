@@ -163,5 +163,12 @@ export function pickSettings<T extends object>(defaults: T, incoming: Record<str
       : typeof value === typeof fallback && !Array.isArray(value);
     if (sameShape) out[key] = value;
   }
-  return out as T;
+  return migrate(out) as T;
+}
+
+/** 旧版设置项的迁移：askOnClose（布尔）改为 closeAction（三态）。 */
+function migrate(settings: Record<string, unknown>): Record<string, unknown> {
+  const { askOnClose, ...rest } = settings;
+  if (typeof askOnClose === "boolean" && rest.closeAction === undefined) rest.closeAction = askOnClose ? "ask" : "quit";
+  return rest;
 }

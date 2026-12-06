@@ -20,18 +20,15 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: oven-sh/setup-bun@v2
         with:
-          version: 12
-      - uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
+          bun-version: latest
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - run: pnpm install --no-frozen-lockfile
-      - run: pnpm tauri build --bundles nsis
+      - run: bun install --no-frozen-lockfile
+      - run: bun run tauri build --bundles nsis
       - uses: actions/upload-artifact@v7
         with:
           name: shx-windows-setup
