@@ -23,7 +23,7 @@ export interface Settings {
   commonUsernames: string[];
   /** 打开本地终端后自动执行的一条命令，空则不执行。 */
   localStartupCommand: string;
-  /** 关闭窗口（含托盘“退出”）时的处置：ask 每次询问，quit 退出，background 后台运行。 */
+  /** 关闭窗口时的处置：ask 每次询问，quit 退出，background 后台运行。 */
   closeAction: CloseAction;
   theme: "dark" | "light" | "auto";
   font: "builtin" | "system";
