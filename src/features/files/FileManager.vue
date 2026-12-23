@@ -2,7 +2,7 @@
 import {
   ArrowLeft, ArrowRight, ArrowUp, ChevronRight, ChevronsDownUp, ChevronsUpDown, ClipboardCopy, ClipboardPaste, Copy, Download, Eye, EyeOff,
   FileArchive, FilePlus, Files, Folder, FolderArchive, FolderOpen, FolderPlus, FolderSearch, FolderUp, House, LocateFixed,
-  PackageOpen, PanelLeft, Pencil, RefreshCw, Scissors, Search, SlidersHorizontal, SquarePen, SquareTerminal, Star, StarOff, Trash2, Upload, X,
+  PackageOpen, PanelBottom, PanelLeft, PanelRight, Pencil, RefreshCw, Scissors, Search, SlidersHorizontal, SquarePen, SquareTerminal, Star, StarOff, Trash2, Upload, X,
 } from "@lucide/vue";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -898,6 +898,9 @@ defineExpose({ terminalCwd, shellRestarted });
         </IconButton>
         <IconButton v-if="canFollow" :selected="follow" :title="t('fm.follow')" @click="toggleFollow"><LocateFixed :size="15" /></IconButton>
         <IconButton :selected="app.fileTree.show" :title="t('fm.tree')" @click="app.fileTree.show = !app.fileTree.show"><PanelLeft :size="15" /></IconButton>
+        <IconButton :title="t(side ? 'fm.positionBottom' : 'fm.positionRight')" @click="app.settings.fileLayout = side ? 'bottom' : 'right'">
+          <component :is="side ? PanelBottom : PanelRight" :size="15" />
+        </IconButton>
       </div>
     </div>
 

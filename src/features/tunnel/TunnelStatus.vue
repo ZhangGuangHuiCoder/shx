@@ -28,9 +28,9 @@ const title = computed(() => {
     <GlobeLock :size="13" class="shrink-0" />
     <span class="max-w-35 truncate">{{ name }}</span>
     <span v-if="run.status?.server" class="max-w-50 truncate tabular-nums">({{ run.status.server }})</span>
-    <span v-if="run.phase === 'running'" :class="[dim, 'flex shrink-0 gap-1 tabular-nums']">
-      <span class="min-w-22 whitespace-nowrap">↑ {{ formatSize(run.upRate) }}/s</span>
-      <span class="min-w-22 whitespace-nowrap">↓ {{ formatSize(run.downRate) }}/s</span>
+    <span v-if="run.phase === 'running'" :class="[dim, 'flex shrink-0 flex-col justify-center text-[10px] leading-none tabular-nums']">
+      <span class="min-w-14 whitespace-nowrap">↑ {{ formatSize(run.upRate) }}/s</span>
+      <span class="min-w-14 whitespace-nowrap">↓ {{ formatSize(run.downRate) }}/s</span>
     </span>
     <span v-else>{{ t(`tunnel.${run.phase}`) }}</span>
   </div>

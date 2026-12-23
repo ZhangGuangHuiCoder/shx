@@ -11,6 +11,8 @@ import RulesDialog from "@/features/rules/RulesDialog.vue";
 import { windowMinWidth } from "@/features/session/layout";
 import SessionView from "@/features/session/SessionView.vue";
 import TunnelDialog from "@/features/tunnel/TunnelDialog.vue";
+import TransferPanel from "@/features/transfer/TransferPanel.vue";
+import { transfersPanel } from "@/features/transfer/transfersPanel";
 import { errorMessage } from "@/shared/api";
 import ContextMenuHost from "@/shared/ui-kit/ContextMenuHost.vue";
 import IconButton from "@/shared/ui-kit/IconButton.vue";
@@ -91,6 +93,7 @@ onMounted(() => {
         <!-- 首页做成覆盖层，避免卸载会话导致服务器端重开 shell。 -->
         <HomePage v-if="app.activeKey === null" class="absolute inset-0 z-10" />
       </div>
+      <TransferPanel v-show="transfersPanel.open" />
       <StatusBar v-show="app.settings.showStatusBar" />
     </main>
     <ContextMenuHost />

@@ -102,3 +102,20 @@ html.vibrancy body {
 .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
   @apply border-x-4 border-y-2;
 }
+
+/* 传输计数框：一段线条沿长方形边线绕行（贪吃蛇）。22 + 160 为 182px 的重复周期。 */
+@keyframes snake {
+  to {
+    stroke-dashoffset: -182;
+  }
+}
+
+.snake {
+  animation: snake 2.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .snake {
+    animation: none;
+  }
+}
