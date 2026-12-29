@@ -86,6 +86,8 @@ export interface KeepAliveState {
   fresh: boolean;
   /** 缺少 tmux 时的安装命令，识别不出包管理器时为 null。 */
   install: string | null;
+  /** 远端为 Windows，不支持 tmux 保活，直接使用普通 shell。 */
+  unsupported?: boolean;
 }
 
 /** 本地保存的私钥。 */

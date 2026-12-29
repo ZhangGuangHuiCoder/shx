@@ -18,7 +18,7 @@ import IconButton from "@/shared/ui-kit/IconButton.vue";
 import { openContextMenu, shortcut, type MenuEntry } from "@/shared/contextMenu";
 import { t, type MessageKey } from "@/shared/i18n";
 import { choose, confirm, message, prompt } from "@/shared/ui";
-import { baseName, formatMode, formatOctal, formatShortTime, formatSize, formatTime, isArchive, joinPath, parentPath, rootOf, ruleMatcher, shellQuote } from "@/shared/util";
+import { baseName, formatMode, formatOctal, formatShortTime, formatSize, formatTime, isArchive, isWindowsPath, joinPath, parentPath, rootOf, ruleMatcher, shellQuote, terminalCdCommand } from "@/shared/util";
 import { isLocalSession } from "@/features/session/local";
 import { IS_WINDOWS } from "@/shared/platform";
 import { uiFamily } from "@/shared/fonts";
@@ -191,8 +191,10 @@ async function goForward() {
 const editingPath = ref(false);
 const pathText = ref("");
 const pathInput = ref<InstanceType<typeof UiInput>>();
-/** 当前路径的根：POSIX 为 "/"，本地 Windows 盘符路径为 "C:/". */
+/** 当前路径的根：POSIX 为 "/"，Windows 盘符路径为 "C:/" 或 "/C:/"。 */
 const rootPath = computed(() => rootOf(path.value));
+/** 根的面包屑标签：盘符根显示 "C:"，"/C:/" 也显示 "C:"。 */
+const rootLabel = computed(() => /^\/?([A-Za-z]:)/.exec(rootPath.value)?.[1] ?? rootPath.value);
 
 const crumbs = computed(() => pathChain(path.value).slice(1).map((step) => ({ name: step.slice(step.lastIndexOf("/") + 1), path: step })));
 
@@ -672,8 +674,8 @@ async function copyText(text: string) {
 }
 
 const follow = ref(false);
-/** 目录跟随靠注入 bash/zsh 钩子；本地 Windows 的 PowerShell 跑不了。 */
-const canFollow = computed(() => !(local.value && IS_WINDOWS));
+/** 目录跟随靠注入 bash/zsh 钩子；本地 Windows 或 Windows 远端（cmd/PowerShell）跑不了。 */
+const canFollow = computed(() => !(local.value && IS_WINDOWS) && !isWindowsPath(path.value));
 let injected = false;
 
 // 让 bash/zsh 每次提示符前用 OSC 7 报告工作目录；tmux 中需额外包装才能透传。
@@ -683,6 +685,10 @@ const CWD_HOOK = String.raw` __shx_cwd() { if [ -n "$TMUX" ]; then printf '\033P
 let shellCwd = "";
 
 function toggleFollow() {
+  if (!canFollow.value) {
+    follow.value = false;
+    return;
+  }
   follow.value = !follow.value;
   if (follow.value && !injected) {
     injected = true;
@@ -698,6 +704,10 @@ function terminalCwd(dir: string) {
 /** 重连后新 shell 没有钩子：重新安装并回到原目录。不用 clear，以免清掉回滚缓冲区。 */
 function shellRestarted() {
   injected = false;
+  if (!canFollow.value) {
+    follow.value = false;
+    return;
+  }
   if (!follow.value) return;
   injected = true;
   const back = shellCwd ? ` cd ${shellQuote(shellCwd)} 2>/dev/null;` : "";
@@ -705,7 +715,7 @@ function shellRestarted() {
 }
 
 function cdTerminal(dir: string) {
-  emit("send", ` cd ${shellQuote(dir)}\r`);
+  emit("send", terminalCdCommand(dir));
 }
 
 function openMenu(e: MouseEvent, index: number | null) {
@@ -872,7 +882,7 @@ defineExpose({ terminalCwd, shellRestarted });
           @blur="editingPath = false"
         />
         <template v-else>
-          <span :class="[crumb, 'min-w-4 shrink']" @click="navigate(rootPath)">{{ rootPath === "/" ? "/" : rootPath.slice(0, 2) }}</span>
+          <span :class="[crumb, 'min-w-4 shrink']" @click="navigate(rootPath)">{{ rootLabel }}</span>
           <template v-for="(c, i) in crumbs" :key="c.path">
             <ChevronRight v-if="i > 0" :size="12" :class="[dim, 'shrink-0']" />
             <span :class="[crumb, 'min-w-4 shrink truncate']" @click="navigate(c.path)">{{ c.name }}</span>

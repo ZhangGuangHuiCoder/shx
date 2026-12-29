@@ -18,7 +18,7 @@ use tokio::sync::{watch, Semaphore};
 
 use crate::error::{AppError, Result};
 use crate::i18n::tr;
-use crate::sftp::{base_name, join, pack_command, pack_dir, pack_dir_command, unique_path};
+use crate::sftp::{base_name, is_windows_remote_path, join, pack_command, pack_dir, pack_dir_command, unique_path, windows_compress_command};
 use crate::ssh::{sh_quote, AppState, Session};
 
 const MAX_CONCURRENT: usize = 3;
@@ -429,7 +429,21 @@ async fn discard(session: &Session, pack: &Pack) {
     *pack.ready.lock() = false;
     let holder = pack.holder.lock().take();
     if let Some(holder) = holder {
-        let _ = session.exec(&format!("rm -rf -- {}", sh_quote(&holder))).await;
+        if is_windows_remote_path(&holder) {
+            // 只清理本功能创建的临时目录，且只含压缩包文件，用纯 SFTP 删除。
+            if base_name(&holder).starts_with(".shx-pack-") {
+                if let Ok(sftp) = session.sftp().await {
+                    if let Ok(entries) = sftp.read_dir(&holder).await {
+                        for entry in entries {
+                            let _ = sftp.remove_file(entry.path()).await;
+                        }
+                    }
+                    let _ = sftp.remove_dir(&holder).await;
+                }
+            }
+        } else {
+            let _ = session.exec(&format!("rm -rf -- {}", sh_quote(&holder))).await;
+        }
     }
 }
 
@@ -452,6 +466,29 @@ async fn archive(
     discard(session, pack).await;
     task.written.lock().clear();
     task.set_state(TransferState::Packing);
+
+    if is_windows_remote_path(&pack.dir) {
+        // Windows 远端无 sh/mktemp：用 SFTP 在远端主目录下建独立临时目录，再用系统 tar.exe 打包。
+        let base = sftp.canonicalize(".").await.unwrap_or_else(|_| "C:/".to_string());
+        let mut holder = String::new();
+        for _ in 0..8 {
+            let candidate = join(&base, &format!(".shx-pack-{}", uuid::Uuid::new_v4().simple()));
+            if !sftp.try_exists(&candidate).await.unwrap_or(true) {
+                sftp.create_dir(&candidate).await?;
+                holder = candidate;
+                break;
+            }
+        }
+        if holder.is_empty() {
+            return Err(crate::error::AppError::msg(crate::i18n::tr("无法在服务器上创建临时目录", "Could not create a temporary directory on the server")));
+        }
+        *pack.holder.lock() = Some(holder.clone());
+        let command = windows_compress_command(&pack.dir, &holder, &pack.names, &pack.archive)?;
+        unless_cancelled(ctl, session.exec(&command)).await?.check()?;
+        *pack.ready.lock() = true;
+        task.set_state(TransferState::Running);
+        return Ok(join(&holder, &pack.archive));
+    }
 
     let made = unless_cancelled(ctl, session.exec(&pack_dir_command())).await?.check()?;
     let holder = pack_dir(&made)
@@ -776,7 +813,11 @@ pub async fn transfer_pack(
     conflict: Conflict,
 ) -> Result<TransferInfo> {
     // 提前校验请求。
-    pack_command(&dir, &names, "/", &archive, level)?;
+    if is_windows_remote_path(&dir) {
+        windows_compress_command(&dir, &dir, &names, &archive)?;
+    } else {
+        pack_command(&dir, &names, "/", &archive, level)?;
+    }
     let session = state.session(&session_id)?;
     let pack = Pack { dir, names, archive, level, holder: Mutex::new(None), ready: Mutex::new(false) };
     let task = Arc::new(Task::packed(&session_id, pack, &dest_dir, conflict));

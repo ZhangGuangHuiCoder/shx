@@ -316,6 +316,8 @@ pub struct Session {
     pub peer: SocketAddr,
     sftp: OnceCell<Arc<SftpSession>>,
     pub names: OnceCell<Names>,
+    /// 远端是否为 Windows，首次探测后缓存。
+    pub(crate) windows: OnceCell<bool>,
     term: Mutex<Option<mpsc::UnboundedSender<TermCmd>>>,
 }
 
@@ -326,6 +328,7 @@ impl Session {
             peer,
             sftp: OnceCell::new(),
             names: OnceCell::new(),
+            windows: OnceCell::new(),
             term: Mutex::new(None),
         }
     }

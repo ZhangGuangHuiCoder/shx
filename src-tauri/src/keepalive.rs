@@ -7,6 +7,7 @@ use tauri::State;
 
 use crate::error::{AppError, Result};
 use crate::i18n::tr;
+use crate::sftp::is_windows_session;
 use crate::ssh::{sh_quote, AppState};
 
 /// 非登录 shell 的 PATH 很简陋，补上 tmux 常见的安装目录。
@@ -20,6 +21,8 @@ pub struct KeepAlive {
     fresh: bool,
     /// 缺少 tmux 时的安装命令，无法识别包管理器时为 None。
     install: Option<String>,
+    /// 远端为 Windows（无 tmux/sh），前端静默改用普通 shell。
+    unsupported: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -140,12 +143,12 @@ fn parse(stdout: &str, stderr: &str) -> Result<KeepAlive> {
     let has = |word: &str| reports.contains(&word);
 
     if has("alive") || has("fresh") {
-        return Ok(KeepAlive { ready: true, fresh: has("fresh"), install: None });
+        return Ok(KeepAlive { ready: true, fresh: has("fresh"), install: None, unsupported: false });
     }
     if has("missing") {
         let root = value("uid") == Some("0");
         let install = value("manager").and_then(|manager| install_command(manager, root));
-        return Ok(KeepAlive { ready: false, fresh: false, install });
+        return Ok(KeepAlive { ready: false, fresh: false, install, unsupported: false });
     }
     let detail = stderr.trim();
     let what = tr("无法创建 tmux 会话", "Could not create the tmux session");
@@ -163,6 +166,9 @@ pub async fn keepalive_prepare(
 ) -> Result<KeepAlive> {
     check_name(&name)?;
     let session = state.session(&id)?;
+    if is_windows_session(&session).await {
+        return Ok(KeepAlive { ready: false, fresh: false, install: None, unsupported: true });
+    }
     let out = session.exec(&sh(&prepare_script(&name, cols.clamp(20, 500), rows.clamp(5, 300)))).await?;
     parse(&out.stdout, &out.stderr)
 }
@@ -170,14 +176,23 @@ pub async fn keepalive_prepare(
 /// 列出所有保活会话，由前端筛选属于当前主机的。
 #[tauri::command]
 pub async fn keepalive_list(state: State<'_, AppState>, id: String) -> Result<Vec<KeptSession>> {
-    let out = state.session(&id)?.exec(&sh(&list_script())).await?;
+    let session = state.session(&id)?;
+    if is_windows_session(&session).await {
+        return Ok(Vec::new());
+    }
+    let out = session.exec(&sh(&list_script())).await?;
     Ok(parse_list(&out.stdout))
 }
 
 #[tauri::command]
 pub async fn keepalive_end(state: State<'_, AppState>, id: String, name: String) -> Result<()> {
+    check_name(&name)?;
+    let session = state.session(&id)?;
+    if is_windows_session(&session).await {
+        return Ok(());
+    }
     let command = end_command(&name)?;
-    let out = state.session(&id)?.exec(&command).await?;
+    let out = session.exec(&command).await?;
     if out.code == 0 {
         return Ok(());
     }

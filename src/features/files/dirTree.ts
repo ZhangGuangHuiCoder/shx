@@ -27,14 +27,14 @@ export function rootNode(root = "/"): DirNode {
   return { path: root, name: root, kind: "dir", children: [], loaded: false };
 }
 
-/** 从根（/ 或 Windows 盘符根）到 path 的各级路径（含自身）。 */
+/** 从根（/、Windows 盘符根或 UNC 根）到 path 的各级路径（含自身）。 */
 export function pathChain(path: string): string[] {
   const root = rootOf(path);
   const out = [root];
-  // 去掉盘符，其余部分按 / 切分；根自带结尾斜杠，拼接时不重复。
-  const rest = root === "/" ? path : path.slice(2);
-  let at = root.slice(0, -1);
-  for (const part of rest.split("/")) {
+  // 去掉根前缀（根自带结尾斜杠，拼接时不重复），其余部分按 / 或 \ 切分。
+  const prefix = root.slice(0, -1);
+  let at = prefix;
+  for (const part of path.slice(prefix.length).split(/[\\/]/)) {
     if (!part) continue;
     at += `/${part}`;
     out.push(at);

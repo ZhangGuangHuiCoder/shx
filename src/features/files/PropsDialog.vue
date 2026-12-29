@@ -10,7 +10,8 @@ import DialogHeader from "@/shared/ui-kit/DialogHeader.vue";
 import FileIcon from "@/shared/ui-kit/FileIcon.vue";
 import { t, type MessageKey } from "@/shared/i18n";
 import { message } from "@/shared/ui";
-import { formatMode, formatSize, formatTime } from "@/shared/util";
+import { formatMode, formatSize, formatTime, isWindowsPath } from "@/shared/util";
+import { isLocalSession } from "@/features/session/local";
 import { dim, focusRing, line, well } from "@/shared/ui-kit/styles";
 
 // 权限位开关样式。
@@ -33,6 +34,8 @@ const measuring = ref(false);
 
 const single = computed(() => (props.items.length === 1 ? props.items[0] : null));
 const hasDir = computed(() => props.items.some((e) => e.kind === "dir"));
+/** Windows 远端文件不支持 Unix 权限/属主，隐藏对应编辑入口，避免误发 chmod/chown；本地 Windows 仍走 localfs。 */
+const windowsItems = computed(() => !isLocalSession(props.sessionId) && props.items.some((e) => isWindowsPath(e.path)));
 const initial = computed(() => {
   const first = props.items[0];
   return {
@@ -86,8 +89,10 @@ async function apply() {
   const paths = props.items.map((e) => e.path);
   applying.value = true;
   try {
-    if (ownerChanged.value) await api.chown(props.sessionId, paths, owner.value.trim(), group.value.trim(), recursive.value);
-    if (modeChanged.value) await api.chmod(props.sessionId, paths, mode.value, recursive.value);
+    if (!windowsItems.value) {
+      if (ownerChanged.value) await api.chown(props.sessionId, paths, owner.value.trim(), group.value.trim(), recursive.value);
+      if (modeChanged.value) await api.chmod(props.sessionId, paths, mode.value, recursive.value);
+    }
     emit("changed");
     show.value = false;
   } catch (e) {
@@ -126,7 +131,7 @@ async function apply() {
         <span :class="dim">{{ t("props.modified") }}</span><span>{{ formatTime(single.mtime) }}</span>
       </div>
 
-      <section>
+      <section v-if="!windowsItems">
         <h4 :class="[dim, 'mx-0 mt-0 mb-2.5 text-xs font-semibold']">{{ t("props.permissions") }}</h4>
         <!-- 左侧权限位，右侧同一值的其他写法及预设，两边联动。 -->
         <div class="flex items-start gap-5">
@@ -163,7 +168,7 @@ async function apply() {
         </div>
       </section>
 
-      <section>
+      <section v-if="!windowsItems">
         <h4 :class="[dim, 'mx-0 mt-0 mb-2.5 text-xs font-semibold']">{{ t("props.ownership") }}</h4>
         <!-- 显式标注用户和组：有值时占位文字不可见。 -->
         <div class="flex items-center gap-2">
@@ -177,13 +182,13 @@ async function apply() {
         </div>
       </section>
 
-      <UiCheckbox v-if="hasDir" v-model:checked="recursive">{{ t("props.recursive") }}</UiCheckbox>
+      <UiCheckbox v-if="hasDir && !windowsItems" v-model:checked="recursive">{{ t("props.recursive") }}</UiCheckbox>
     </div>
 
     <template #footer>
       <div class="flex justify-end gap-2">
         <UiButton @click="show = false">{{ t("common.close") }}</UiButton>
-        <UiButton type="primary" :disabled="!octalValid || (!modeChanged && !ownerChanged)" :loading="applying" @click="apply">{{ t("props.apply") }}</UiButton>
+        <UiButton v-if="!windowsItems" type="primary" :disabled="!octalValid || (!modeChanged && !ownerChanged)" :loading="applying" @click="apply">{{ t("props.apply") }}</UiButton>
       </div>
     </template>
   </UiModal>

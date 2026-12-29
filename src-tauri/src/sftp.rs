@@ -56,7 +56,11 @@ pub fn join(dir: &str, name: &str) -> String {
 }
 
 pub fn base_name(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    if is_windows_remote_path(path) {
+        path.trim_end_matches(|c| c == '/' || c == '\\').rsplit(|c| c == '/' || c == '\\').next().unwrap_or(path)
+    } else {
+        path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    }
 }
 
 pub(crate) fn parse_id_file(text: &str, id_field: usize) -> HashMap<u32, String> {
@@ -282,10 +286,18 @@ pub async fn sftp_move(
                 tr("已存在于目标目录", "already exists in the destination")
             )));
         }
-        // SFTP rename 不能跨文件系统，改用 mv。
+        // SFTP rename 不能跨文件系统，Unix 改用 mv；Windows 远端用纯 SFTP 复制后删源（跨盘可用）。
         if sftp.rename(&path, &dest).await.is_err() {
-            let cmd = format!("mv -- {} {}", sh_quote(&path), sh_quote(&dest));
-            session.exec(&cmd).await?.check()?;
+            if is_windows_remote_path(&path) {
+                if let Err(e) = copy_sftp_tree(&sftp, &path, &dest).await {
+                    let _ = remove_recursive(&sftp, dest).await;
+                    return Err(e);
+                }
+                remove_recursive(&sftp, path).await?;
+            } else {
+                let cmd = format!("mv -- {} {}", sh_quote(&path), sh_quote(&dest));
+                session.exec(&cmd).await?.check()?;
+            }
         }
     }
     Ok(())
@@ -303,10 +315,18 @@ pub async fn sftp_copy(
     }
     let session = state.session(&id)?;
     let sftp = session.sftp().await?;
+    let windows = is_windows_remote_path(&dest_dir);
     for path in paths {
         let dest = unique_path(&sftp, &dest_dir, base_name(&path)).await?;
-        let cmd = format!("cp -a -- {} {}", sh_quote(&path), sh_quote(&dest));
-        session.exec(&cmd).await?.check()?;
+        if windows {
+            if let Err(e) = copy_sftp_tree(&sftp, &path, &dest).await {
+                let _ = remove_recursive(&sftp, dest).await;
+                return Err(e);
+            }
+        } else {
+            let cmd = format!("cp -a -- {} {}", sh_quote(&path), sh_quote(&dest));
+            session.exec(&cmd).await?.check()?;
+        }
     }
     Ok(())
 }
@@ -325,6 +345,24 @@ pub async fn sftp_chmod(
     let session = state.session(&id)?;
     let mode = mode & 0o7777;
     if recursive {
+        if paths.iter().any(|p| is_windows_remote_path(p)) {
+            let sftp = session.sftp().await?;
+            let mut stack = paths;
+            while let Some(path) = stack.pop() {
+                let meta = sftp.symlink_metadata(&path).await?;
+                // 与本地实现一致：递归时跳过符号链接，不修改链接目标或链接本身。
+                if meta.file_type() == FileType::Symlink {
+                    continue;
+                }
+                sftp.set_metadata(&path, Metadata { permissions: Some(mode), ..Metadata::empty() }).await?;
+                if meta.file_type() == FileType::Dir {
+                    for child in sftp.read_dir(&path).await? {
+                        stack.push(child.path());
+                    }
+                }
+            }
+            return Ok(());
+        }
         let cmd = format!("chmod -R {mode:o} -- {}", quote_all(&paths));
         session.exec(&cmd).await?.check()?;
         return Ok(());
@@ -351,6 +389,9 @@ pub async fn sftp_chown(
 ) -> Result<()> {
     if local::is_local(&id) {
         return localfs::chown(paths, owner, group, recursive).await;
+    }
+    if paths.iter().any(|p| is_windows_remote_path(p)) {
+        return Err(AppError::msg(tr("Windows 远端不支持修改所有者与所属组", "Changing owner or group is not supported on Windows remotes")));
     }
     let spec = owner_spec(&owner, &group)?;
     let flag = if recursive { "-R " } else { "" };
@@ -439,6 +480,11 @@ pub async fn sftp_write_text(
 pub async fn sftp_du(state: State<'_, AppState>, id: String, path: String) -> Result<u64> {
     if local::is_local(&id) {
         return localfs::du(path).await;
+    }
+    if is_windows_remote_path(&path) {
+        let session = state.session(&id)?;
+        let sftp = session.sftp().await?;
+        return du_sftp(&sftp, &path).await;
     }
     let out = state
         .session(&id)?
@@ -539,6 +585,9 @@ pub async fn sftp_compress(
     if local::is_local(&id) {
         return localfs::compress(dir, names, archive, level, remove_source.unwrap_or(false)).await;
     }
+    if is_windows_remote_path(&dir) {
+        return compress_windows_remote(&state, &id, dir, names, archive, remove_source.unwrap_or(false)).await;
+    }
     let cmd = compress_command(&dir, &names, &archive, level, remove_source.unwrap_or(false))?;
     state.session(&id)?.exec(&cmd).await?.check()?;
     Ok(())
@@ -592,6 +641,11 @@ pub async fn sftp_extract(
     if local::is_local(&id) {
         return localfs::extract(path, dest_dir).await;
     }
+    if is_windows_remote_path(&path) {
+        let cmd = windows_extract_command(&path, &dest_dir)?;
+        state.session(&id)?.exec(&cmd).await?.check()?;
+        return Ok(());
+    }
     let cmd = extract_command(&path, &dest_dir)?;
     state.session(&id)?.exec(&cmd).await?.check()?;
     Ok(())
@@ -615,6 +669,243 @@ pub(crate) fn extract_command(path: &str, dest_dir: &str) -> Result<String> {
     }
 }
 
+// ─── Windows 远端压缩/解压 ──────────────────────────────────────────────────
+// Windows 远端没有 zip/unzip/rm，且 cmd 不认单引号、PowerShell 5.1 不支持 &&；
+// 统一使用 Windows 10/11 自带的 tar.exe（bsdtar），-C 指定工作目录、双引号正斜杠路径，
+// 清理同名压缩包与打包后删源走纯 SFTP，不依赖 cmd/PowerShell 文件命令。
+
+/// 判断是否为 Windows 远端路径（盘符 C:/、/C:/ 或 UNC \\server、//server）。
+pub(crate) fn is_windows_remote_path(path: &str) -> bool {
+    fn drive(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+    }
+    drive(path) || path.strip_prefix('/').is_some_and(drive) || path.starts_with("\\\\") || path.starts_with("//")
+}
+
+/// 转为正斜杠路径并去掉盘符路径多余的 `/C:/` 前缀；无反斜杠后双引号内不会被解析为 \" 转义。
+fn win_forward(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let b = path.as_bytes();
+    if b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        path[1..].to_string()
+    } else {
+        path
+    }
+}
+
+/// Windows 命令行参数用双引号包裹（cmd 与 PowerShell 通用）。
+/// 双引号内 cmd 会展开 `%VAR%`、PowerShell 会展开 `$var`/反引号/转义符，且换行可能截断命令；
+/// 两种 shell 没有共同的转义写法，遇到这些字符直接拒绝，避免文件名被静默改写成别的路径。
+fn win_arg(s: &str) -> Result<String> {
+    if s.chars().any(|c| matches!(c, '"' | '%' | '$' | '`' | '!') || c.is_control()) {
+        return Err(AppError::msg(tr(
+            "Windows 远端路径包含无法安全传入命令行的字符（\" % $ ` ! 或控制字符）",
+            "Windows remote path contains characters that cannot be safely passed through the command line (\" % $ ` ! or control characters)",
+        )));
+    }
+    Ok(format!("\"{s}\""))
+}
+
+/// Windows 远端 tar.exe 打包命令：在 `dir` 中打包 `names`，输出到 `out_dir`（默认同 `dir`）。
+pub(crate) fn windows_compress_command(dir: &str, out_dir: &str, names: &[String], archive: &str) -> Result<String> {
+    if names.is_empty() {
+        return Err(AppError::msg(tr("没有可打包的内容", "Nothing to pack")));
+    }
+    if archive.is_empty() || archive.contains(|c| c == '/' || c == '\\') {
+        return Err(AppError::msg(tr("压缩包名称无效", "Invalid archive name")));
+    }
+    let format = format_of(archive)?;
+    let flag = match format {
+        Format::Zip => "-a -cf",
+        Format::Tar => "-cf",
+        Format::Gzip => "-czf",
+        Format::Bzip2 => "-cjf",
+        Format::Xz => "-cJf",
+    };
+    let dir = win_arg(&win_forward(dir))?;
+    let target = win_arg(&join(&win_forward(out_dir), archive))?;
+    let items = names
+        .iter()
+        .map(|n| win_arg(&format!("./{}", n.replace('\\', "/"))))
+        .collect::<Result<Vec<_>>>()?
+        .join(" ");
+    Ok(format!("tar.exe {flag} {target} -C {dir} -- {items}"))
+}
+
+fn windows_extract_command(path: &str, dest_dir: &str) -> Result<String> {
+    let lower = path.to_lowercase();
+    let supported = lower.ends_with(".zip")
+        || [".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"].iter().any(|ext| lower.ends_with(ext));
+    if !supported {
+        return Err(AppError::msg(tr(
+            "Windows 远端支持解压 .zip 与 .tar 系列压缩包（不支持单文件 .gz）",
+            "Windows remotes support extracting .zip and .tar archives (plain .gz is not supported)",
+        )));
+    }
+    Ok(format!("tar.exe -x -f {} -C {}", win_arg(&win_forward(path))?, win_arg(&win_forward(dest_dir))?))
+}
+
+async fn compress_windows_remote(
+    state: &State<'_, AppState>,
+    id: &str,
+    dir: String,
+    names: Vec<String>,
+    archive: String,
+    remove_source: bool,
+) -> Result<()> {
+    let cmd = windows_compress_command(&dir, &dir, &names, &archive)?;
+    let session = state.session(id)?;
+    let sftp = session.sftp().await?;
+    // SFTP 操作沿用调用方给的路径形态（与列表/canonicalize 一致），仅在命令行里转成盘符正斜杠形式。
+    let target = join(&dir, &archive);
+    // zip 追加模式会保留旧内容，先删已有同名文件。
+    if sftp.try_exists(&target).await.unwrap_or(false) {
+        sftp.remove_file(&target).await?;
+    }
+    session.exec(&cmd).await?.check()?;
+    let size = sftp.metadata(&target).await.ok().and_then(|m| m.size).unwrap_or(0);
+    if size == 0 {
+        return Err(AppError::msg(tr("压缩包未生成或为空", "Archive was not created or is empty")));
+    }
+    if remove_source {
+        for name in names.iter().filter(|n| n.as_str() != &archive) {
+            remove_recursive(&sftp, join(&dir, name)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// 纯 SFTP 复制文件/目录树（Windows 远端无 cp），避免深目录递归栈溢出。
+async fn copy_sftp_tree(sftp: &SftpSession, src: &str, dest: &str) -> Result<()> {
+    let mut stack = vec![(src.to_string(), dest.to_string())];
+    while let Some((from, to)) = stack.pop() {
+        let meta = sftp.symlink_metadata(&from).await?;
+        if meta.file_type() == FileType::Dir {
+            sftp.create_dir(&to).await?;
+            for child in sftp.read_dir(&from).await? {
+                stack.push((child.path(), join(&to, &child.file_name())));
+            }
+        } else if meta.file_type() == FileType::Symlink {
+            // Windows 创建符号链接常因权限受限失败，尽力复制不中断其余文件。
+            if let Ok(target) = sftp.read_link(&from).await {
+                let _ = sftp.symlink(&to, &target).await;
+            }
+        } else {
+            let mut reader = sftp.open_with_flags(&from, OpenFlags::READ).await?;
+            let mut writer = sftp.open_with_flags(&to, OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE).await?;
+            tokio::io::copy(&mut reader, &mut writer).await?;
+            writer.shutdown().await?;
+            // 尽量保留修改时间与属性（对应 Unix cp -a），设置失败不影响文件内容。
+            let attrs = Metadata { permissions: meta.permissions, mtime: meta.mtime, ..Metadata::empty() };
+            let _ = sftp.set_metadata(&to, attrs).await;
+        }
+    }
+    Ok(())
+}
+
+/// 纯 SFTP 统计目录占用字节数（Windows 远端无 du），符号链接不计大小也不跟随。
+async fn du_sftp(sftp: &SftpSession, root: &str) -> Result<u64> {
+    let meta = sftp.symlink_metadata(root).await?;
+    if meta.file_type() != FileType::Dir {
+        return Ok(meta.size.unwrap_or(0));
+    }
+    let mut total = 0;
+    let mut stack = vec![root.to_string()];
+    while let Some(dir) = stack.pop() {
+        // 与 du 一致：子目录不可读时跳过，不影响其余统计。
+        let Ok(children) = sftp.read_dir(&dir).await else { continue };
+        for child in children {
+            let p = child.path();
+            if let Ok(meta) = sftp.symlink_metadata(&p).await {
+                if meta.file_type() == FileType::Dir {
+                    stack.push(p);
+                } else if meta.file_type() == FileType::File {
+                    total += meta.size.unwrap_or(0);
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// 不区分大小写的通配符匹配（`*` 任意串、`?` 单字符），与 Unix 端 `find -iname` 的模式语义一致。
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let lower = |s: &str| s.to_lowercase().chars().collect::<Vec<char>>();
+    let (p, t) = (lower(pattern), lower(text));
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 纯 SFTP 广度优先按文件名搜索（Windows 的 find.exe 是搜文件内容的工具，不可用于此）。
+async fn search_sftp(sftp: &SftpSession, dir: &str, pattern: &str, names: &Names) -> Vec<FileEntry> {
+    let glob = format!("*{pattern}*");
+    let mut found = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(dir.to_string(), String::new())]);
+    while let Some((current, rel_prefix)) = queue.pop_front() {
+        let Ok(children) = sftp.read_dir(&current).await else { continue };
+        for child in children {
+            let fname = child.file_name();
+            let rel = if rel_prefix.is_empty() { fname.clone() } else { format!("{rel_prefix}/{fname}") };
+            let full = join(&current, &fname);
+            let Ok(meta) = sftp.symlink_metadata(&full).await else { continue };
+            if meta.file_type() == FileType::Dir {
+                queue.push_back((full.clone(), rel.clone()));
+            }
+            if wildcard_match(&glob, &fname) {
+                found.push(entry(rel, full, &meta, names));
+                if found.len() >= SEARCH_LIMIT {
+                    return found;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// 通过 SFTP 探测远端是否为 Windows（不执行 shell 命令，不受 cmd/PowerShell 影响），结果按会话缓存。
+pub(crate) async fn is_windows_session(session: &Session) -> bool {
+    *session
+        .windows
+        .get_or_init(|| async {
+            if let Ok(sftp) = session.sftp().await {
+                if let Ok(home) = sftp.canonicalize(".").await {
+                    if is_windows_remote_path(&home) {
+                        return true;
+                    }
+                }
+                // 无法从主目录判断时探测系统文件，兼容服务端只接受某一种路径前缀的情况。
+                for probe in ["C:/Windows/System32/cmd.exe", "/C:/Windows/System32/cmd.exe"] {
+                    if sftp.try_exists(probe).await.unwrap_or(false) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+}
+
 /// 按文件名搜索（不区分大小写），最多 SEARCH_LIMIT 条。
 #[tauri::command]
 pub async fn sftp_search(
@@ -625,6 +916,12 @@ pub async fn sftp_search(
 ) -> Result<Vec<FileEntry>> {
     if local::is_local(&id) {
         return localfs::search(dir, &pattern).await;
+    }
+    if is_windows_remote_path(&dir) {
+        let session = state.session(&id)?;
+        let sftp = session.sftp().await?;
+        // Windows 远端没有 /etc/passwd，属性栏的属主/属组留空。
+        return Ok(search_sftp(&sftp, &dir, &pattern, &Names::default()).await);
     }
     let session = state.session(&id)?;
     let cmd = format!(
@@ -646,4 +943,73 @@ pub async fn sftp_search(
     }))
     .await;
     Ok(found.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_remote_paths_and_forward_slashes() {
+        assert!(is_windows_remote_path("C:/Users/a"));
+        assert!(is_windows_remote_path("C:\\Users\\a"));
+        assert!(is_windows_remote_path("/C:/Users/a"));
+        assert!(is_windows_remote_path("\\\\server\\share"));
+        assert!(is_windows_remote_path("//server/share"));
+        assert!(!is_windows_remote_path("/home/user"));
+        assert_eq!(win_forward("/C:/Users/a b/"), "C:/Users/a b/");
+        assert_eq!(win_forward("C:\\Users\\a"), "C:/Users/a");
+        assert_eq!(base_name("C:\\Users\\a\\file.txt"), "file.txt");
+        assert_eq!(base_name("/home/user/file.txt"), "file.txt");
+        assert_eq!(base_name("/home/user/a\\b.txt"), "a\\b.txt");
+    }
+
+    #[test]
+    fn windows_compress_uses_tar_exe_and_double_quotes() {
+        let names = vec!["a.txt".to_string(), "my dir".to_string()];
+        let cmd = windows_compress_command("C:\\Users\\a b", "C:\\Users\\a b", &names, "out.zip").unwrap();
+        assert_eq!(cmd, "tar.exe -a -cf \"C:/Users/a b/out.zip\" -C \"C:/Users/a b\" -- \"./a.txt\" \"./my dir\"");
+        let to_holder = windows_compress_command("C:/src", "C:/tmp/.shx-pack-1", &names, "out.tar.gz").unwrap();
+        assert_eq!(to_holder, "tar.exe -czf \"C:/tmp/.shx-pack-1/out.tar.gz\" -C \"C:/src\" -- \"./a.txt\" \"./my dir\"");
+        assert!(!cmd.contains('\'') && !cmd.contains("&&"));
+        assert!(windows_compress_command("C:/d", "C:/d", &[], "out.zip").is_err());
+        // 压缩包名带路径分隔符应报名称无效，而不是“没有可打包的内容”。
+        assert!(windows_compress_command("C:/d", "C:/d", &names, "sub/out.zip").is_err());
+    }
+
+    #[test]
+    fn windows_args_reject_shell_expansion() {
+        let names = vec!["a$b.txt".to_string()];
+        assert!(windows_compress_command("C:/d", "C:/d", &names, "out.zip").is_err());
+        assert!(windows_compress_command("C:/d", "C:/d", &["a%TEMP%.txt".to_string()], "out.zip").is_err());
+        assert!(windows_compress_command("C:/d", "C:/d", &["a`b.txt".to_string()], "out.zip").is_err());
+        assert!(windows_compress_command("C:/d", "C:/d", &["a!b.txt".to_string()], "out.zip").is_err());
+        assert!(windows_compress_command("C:/d", "C:/d", &["a\nb.txt".to_string()], "out.zip").is_err());
+        assert!(windows_compress_command("C:/d$x", "C:/d$x", &["a.txt".to_string()], "out.zip").is_err());
+        assert!(windows_extract_command("C:/a$b.zip", "C:/out").is_err());
+        assert!(windows_extract_command("C:/a.zip", "C:/out$").is_err());
+        // 中文、空格、括号等普通字符在双引号内安全。
+        assert!(windows_compress_command("C:/数据", "C:/数据", &["a (1).txt".to_string()], "out.zip").is_ok());
+    }
+
+    #[test]
+    fn windows_extract_formats() {
+        let cmd = windows_extract_command("D:\\pack\\a.zip", "D:\\out dir").unwrap();
+        assert_eq!(cmd, "tar.exe -x -f \"D:/pack/a.zip\" -C \"D:/out dir\"");
+        assert!(windows_extract_command("C:/a.tar.gz", "C:/out").is_ok());
+        assert!(windows_extract_command("C:/a.gz", "C:/out").is_err());
+    }
+
+    #[test]
+    fn wildcard_search_matches_find_iname_semantics() {
+        assert!(wildcard_match("*abc*", "xxABCyy"));
+        assert!(wildcard_match("*abc*", "abc"));
+        assert!(!wildcard_match("*abc*", "ab"));
+        assert!(wildcard_match("*a?c*", "xxaBc"));
+        assert!(!wildcard_match("*a?c*", "xxac"));
+        assert!(wildcard_match("*.tar.gz", "backup.TAR.GZ"));
+        assert!(wildcard_match("*", "anything"));
+        assert!(wildcard_match("*a*b*", "a---b"));
+        assert!(!wildcard_match("*a*b*", "a---c"));
+    }
 }

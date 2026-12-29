@@ -66,18 +66,25 @@ export function joinPath(dir: string, name: string): string {
 }
 
 /**
- * 路径所在根：POSIX 的 "/"，或 Windows 盘符根 "C:/"（本地会话可能给出盘符路径）。
- * 不属于这两者时按 POSIX 处理。
+ * 路径所在根：POSIX 的 "/"，Windows 盘符根 "C:/"（也接受 SFTP 返回的 "/C:/" 形式），
+ * 或正斜杠 UNC 根 "//server/share/"。其他路径按 POSIX 处理。
  */
 export function rootOf(path: string): string {
-  return /^[A-Za-z]:(\/|$)/.test(path) ? `${path.slice(0, 2)}/` : "/";
+  const drive = /^(\/?[A-Za-z]:)(?:[\\/]|$)/.exec(path);
+  if (drive) return `${drive[1]}/`;
+  const unc = /^(\/{2}[^/]+\/[^/]+)(?:\/|$)/.exec(path);
+  if (unc) return `${unc[1]}/`;
+  return "/";
 }
 
+/** 上一级路径；已在根目录时返回根自身。兼容 Windows 盘符（含 /C:/）、UNC 与反斜杠路径。 */
 export function parentPath(path: string): string {
   const root = rootOf(path);
-  const trimmed = path.replace(/\/+$/, "");
-  const i = trimmed.lastIndexOf("/");
-  return i < root.length ? root : trimmed.slice(0, i);
+  const trimmed = path.replace(/[\\/]+$/, "");
+  if (trimmed.length <= root.length) return root;
+  const i = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const parent = i < 0 ? "" : trimmed.slice(0, i);
+  return parent.length < root.length ? root : parent;
 }
 
 export function baseName(path: string): string {
@@ -87,6 +94,20 @@ export function baseName(path: string): string {
 /** POSIX shell 单引号转义。 */
 export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** 是否为 Windows 风格路径（盘符 C:/、C:\、/C:/ 或 UNC \\server、//server）。 */
+export function isWindowsPath(path: string): boolean {
+  return /^(?:[A-Za-z]:[\\/]|\/[A-Za-z]:[\\/]|\\\\|\/\/)/.test(path);
+}
+
+/** 发往终端的切换目录命令：Windows 用 pushd（cmd/PowerShell 通用、支持跨盘），其余用 POSIX cd。 */
+export function terminalCdCommand(dir: string): string {
+  if (isWindowsPath(dir)) {
+    const target = dir.replace(/^\/(?=[A-Za-z]:[\\/])/, "").replace(/\//g, "\\");
+    return ` pushd "${target}"\r`;
+  }
+  return ` cd ${shellQuote(dir)}\r`;
 }
 
 /**

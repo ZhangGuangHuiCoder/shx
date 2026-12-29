@@ -73,6 +73,7 @@ let installOffered = false;
 async function prepareKeepAlive(id: string, name: string): Promise<{ fresh: boolean } | null> {
   try {
     const state = await api.keepAlivePrepare(id, name, term.cols, term.rows);
+    if (state.unsupported) return null;
     if (state.ready) return { fresh: state.fresh };
     if (!installOffered) {
       installOffered = true;
