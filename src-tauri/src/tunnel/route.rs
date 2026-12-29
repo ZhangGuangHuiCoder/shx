@@ -233,19 +233,17 @@ impl Local {
     pub fn shadows(&self) -> Vec<Cidr> {
         self.lans.iter().map(|lan| lan.net).chain(self.pinned.iter().map(|(addr, _)| Cidr::host(*addr))).collect()
     }
-
-    pub fn on_lan(&self, ip: Ipv4Addr) -> bool {
-        self.lans.iter().any(|lan| lan.net.contains(ip))
-    }
 }
 
 /// 系统路由表，使用跨平台的 route_manager。
 #[cfg(any(target_os = "macos", windows))]
 pub mod table {
     use std::io;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use getifaddrs::{Address, InterfaceFlags};
+    #[cfg(target_os = "macos")]
+    use route_manager::RouteKind;
     use route_manager::{Route, RouteManager};
 
     use super::{Cidr, Lan, Local};
@@ -267,6 +265,97 @@ pub mod table {
     /// 需管理员权限；网卡撤除后路由随之消失，无需删除。
     pub fn add(net: &Cidr, interface: u32) -> io::Result<()> {
         RouteManager::new()?.add(&Route::new(IpAddr::V4(net.addr), net.prefix).with_if_index(interface))
+    }
+
+    /// 屏蔽非本地 IPv6 出口时添加的路由，drop 时撤销（Windows 的随网卡消失，无需删除）。
+    pub struct Ipv6Block {
+        routes: Vec<Route>,
+    }
+
+    impl Drop for Ipv6Block {
+        fn drop(&mut self) {
+            for route in self.routes.drain(..) {
+                let _ = RouteManager::new().and_then(|mut manager| manager.delete(&route));
+            }
+        }
+    }
+
+    fn add_block_route(block: &mut Ipv6Block, route: Route) -> io::Result<()> {
+        RouteManager::new()?.add(&route)?;
+        block.routes.push(route);
+        Ok(())
+    }
+
+    /// 覆盖全部 IPv6 地址中除 `except` 外的部分：不含 except 时用两条 /1，含有时按前缀树
+    /// 拆成不含该地址的兄弟网段（最多 128 条），用于保留 IPv6 SSH 服务器。
+    fn ipv6_spans(except: Option<Ipv6Addr>) -> Vec<(Ipv6Addr, u8)> {
+        let Some(except) = except else {
+            return vec![(Ipv6Addr::UNSPECIFIED, 1), (Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1)];
+        };
+        let inside = |prefix: u8, net: Ipv6Addr| {
+            (u128::from(net) >> u32::from(128 - prefix)) == (u128::from(except) >> u32::from(128 - prefix))
+        };
+        let mut spans = Vec::new();
+        let mut stack = vec![(Ipv6Addr::UNSPECIFIED, 0u8)];
+        while let Some((net, prefix)) = stack.pop() {
+            if prefix > 0 && !inside(prefix, net) {
+                spans.push((net, prefix));
+            } else if prefix < 128 {
+                let half = 1u128 << (127 - prefix);
+                let base = u128::from(net);
+                stack.push((Ipv6Addr::from(base), prefix + 1));
+                stack.push((Ipv6Addr::from(base | half), prefix + 1));
+            }
+        }
+        spans
+    }
+
+    /// 屏蔽非本地 IPv6 出口：覆盖除 IPv6 SSH 服务器外的全部 IPv6 地址，但比回环、链路本地和
+    /// 本地网段的更具体路由都短，不影响本机与局域网 IPv6。
+    ///
+    /// macOS 用拒绝路由，连接立即失败；Windows 没有拒绝路由，改为把 IPv6 指向隧道网卡，
+    /// 由助手丢弃（见 `helper::pump`）。失败时已加的路由由 `Ipv6Block` 回滚。
+    pub fn block_ipv6(interface: u32, server: IpAddr) -> io::Result<Ipv6Block> {
+        let _ = interface;
+        let except = match server {
+            IpAddr::V6(server) => Some(server),
+            IpAddr::V4(_) => None,
+        };
+        let mut block = Ipv6Block { routes: Vec::new() };
+        for (net, prefix) in ipv6_spans(except) {
+            let route = Route::new(IpAddr::V6(net), prefix);
+            #[cfg(target_os = "macos")]
+            let route = route.with_kind(RouteKind::Unreachable);
+            #[cfg(windows)]
+            let route = route.with_if_index(interface);
+            add_block_route(&mut block, route)?;
+        }
+        Ok(block)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn count(spans: &[(Ipv6Addr, u8)]) -> u128 {
+            spans.iter().map(|(_, prefix)| 1u128 << (128 - u32::from(*prefix))).sum()
+        }
+
+        #[test]
+        fn ipv6_spans_cover_everything_without_server() {
+            let all = ipv6_spans(None);
+            assert_eq!(all, vec![(Ipv6Addr::UNSPECIFIED, 1), (Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1)]);
+            for server in ["2001:db8::1".parse().unwrap(), "::".parse().unwrap(), "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()] {
+                let spans = ipv6_spans(Some(server));
+                assert!(spans.len() <= 128);
+                assert_eq!(count(&spans), u128::MAX, "covers all but the server");
+                let covered = spans.iter().any(|(net, prefix)| {
+                    let mask = u128::MAX << (128 - u32::from(*prefix));
+                    u128::from(*net) & mask == u128::from(server) & mask
+                });
+                assert!(!covered, "server {server} must stay outside the block");
+            }
+        }
     }
 
     /// 只读查询，失败时视为没有。
@@ -332,6 +421,8 @@ pub mod table {
         scoped: Vec<Route>,
         #[cfg(target_os = "macos")]
         displaced: Vec<(Ipv4Addr, u32)>,
+        /// 屏蔽 IPv6 加的路由，先于其他路由还原，避免残留。
+        ipv6: Option<Ipv6Block>,
     }
 
     impl Takeover {
@@ -343,13 +434,19 @@ pub mod table {
                 let scoped = |lan: &Lan| Route::new(IpAddr::V4(lan.net.addr), lan.net.prefix).with_if_index(lan.interface).with_if_scope(true);
                 // 已存在的路由加不上，也无需还原。
                 let added = |route: &Route| RouteManager::new().and_then(|mut manager| manager.add(route)).is_ok();
-                Self { pinned: local.pinned.clone(), scoped: local.lans.iter().filter(overlapped).map(scoped).filter(added).collect(), displaced: Vec::new() }
+                Self { pinned: local.pinned.clone(), scoped: local.lans.iter().filter(overlapped).map(scoped).filter(added).collect(), displaced: Vec::new(), ipv6: None }
             }
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (local, routes);
                 Self::default()
             }
+        }
+
+        /// 屏蔽非本地 IPv6；失败时已加路由已回滚，调用方决定是否继续。
+        pub fn block_ipv6(&mut self, interface: u32, server: IpAddr) -> io::Result<()> {
+            self.ipv6 = Some(block_ipv6(interface, server)?);
+            Ok(())
         }
 
         /// 路由添加失败时，若被网关主机路由占位则删除它；返回 true 表示可重试。

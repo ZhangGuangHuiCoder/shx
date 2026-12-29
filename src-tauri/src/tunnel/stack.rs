@@ -1,7 +1,7 @@
 //! 用户态协议栈：把 IP 包还原为 TCP 连接并逐条转发。
 //!
 //! 连接在本机终结，转发的是数据而非 IP 包，避免 TCP-over-TCP；代价是只支持 TCP。
-//! 唯一处理的 UDP 是 DNS：改用 TCP 转发给原服务器，应答超出 UDP 限制时返回截断标志让客户端改用 TCP。
+//! 唯一处理的 UDP 是 DNS：改用 TCP 转发（目标由拨号方决定，可能是远端解析器），应答超出 UDP 限制时返回截断标志让客户端改用 TCP。
 
 use std::future::poll_fn;
 use std::io;

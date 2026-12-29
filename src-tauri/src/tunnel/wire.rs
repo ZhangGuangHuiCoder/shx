@@ -14,6 +14,12 @@ pub struct Setup {
     pub mtu: u16,
     /// 需加路由的网段。
     pub routes: Vec<Cidr>,
+    /// SSH 服务器地址；为 IPv6 时屏蔽 IPv6 需保留到它的主机路由。
+    #[serde(default)]
+    pub server: Option<std::net::IpAddr>,
+    /// 隧道期间把系统 DNS 改为该地址（远端解析器）；None 不改。
+    #[serde(default)]
+    pub dns: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -24,6 +30,12 @@ pub struct Device {
     pub index: u32,
     /// 未能添加路由的网段。
     pub skipped: Vec<Cidr>,
+    /// 是否已屏蔽非本地 IPv6 出口。
+    #[serde(default)]
+    pub ipv6_blocked: bool,
+    /// 是否已把系统 DNS 改为远端解析器。
+    #[serde(default)]
+    pub dns_set: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]

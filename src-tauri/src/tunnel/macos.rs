@@ -213,17 +213,95 @@ pub async fn terminated() {
 
 /// 从 resolv.conf 读取系统 IPv4 DNS 服务器。
 pub fn resolvers() -> Vec<Ipv4Addr> {
-    std::fs::read_to_string("/etc/resolv.conf").map(|text| nameservers(&text)).unwrap_or_default()
-}
-
-fn nameservers(resolv_conf: &str) -> Vec<Ipv4Addr> {
-    let server = |line: &str| {
-        let mut words = line.split_whitespace();
-        (words.next() == Some("nameserver")).then(|| words.next()?.parse().ok()).flatten()
-    };
-    resolv_conf.lines().filter_map(server).collect()
+    std::fs::read_to_string("/etc/resolv.conf").map(|text| super::nameservers(&text)).unwrap_or_default()
 }
 
 pub fn configure(builder: DeviceBuilder) -> std::result::Result<DeviceBuilder, String> {
     Ok(builder)
+}
+
+// ---- 系统 DNS（隧道期间指向远端解析器） ----
+
+const NETWORKSETUP: &str = "/usr/sbin/networksetup";
+
+extern "C" {
+    fn if_indextoname(ifindex: u32, ifname: *mut std::os::raw::c_char) -> *mut std::os::raw::c_char;
+}
+
+/// 修改前的 DNS 配置；离开作用域时还原。
+pub struct DnsGuard {
+    service: String,
+    original: Vec<String>,
+}
+
+impl Drop for DnsGuard {
+    fn drop(&mut self) {
+        let mut args: Vec<String> = vec!["-setdnsservers".into(), self.service.clone()];
+        if self.original.is_empty() {
+            args.push("Empty".into());
+        } else {
+            args.extend(self.original.iter().cloned());
+        }
+        let _ = Command::new(NETWORKSETUP).args(&args).output();
+        flush_dns();
+    }
+}
+
+fn networksetup(args: &[&str]) -> std::result::Result<String, String> {
+    let output = Command::new(NETWORKSETUP).args(args).output().map_err(|e| format!("{NETWORKSETUP}: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(detail.trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn flush_dns() {
+    let _ = Command::new("/usr/bin/dscacheutil").arg("-flushcache").output();
+    let _ = Command::new("/usr/bin/killall").args(["-HUP", "mDNSResponder"]).output();
+}
+
+fn interface_name(index: u32) -> Option<String> {
+    let mut buffer = [0 as std::os::raw::c_char; 32];
+    // SAFETY: buffer 足够容纳接口名；失败返回空指针。
+    if unsafe { if_indextoname(index, buffer.as_mut_ptr()) }.is_null() {
+        return None;
+    }
+    // SAFETY: 成功时缓冲区以零结尾。
+    unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_str().ok().map(str::to_string)
+}
+
+/// `networksetup -listnetworkserviceorder` 中对应网卡的服务名。
+fn service_for_device(device: &str) -> Option<String> {
+    let output = networksetup(&["-listnetworkserviceorder"]).ok()?;
+    let mut name: Option<String> = None;
+    for line in output.lines().map(str::trim) {
+        let numbered = line.starts_with('(') && line.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+        if numbered {
+            name = line.split_once(") ").map(|(_, service)| service.to_string());
+        } else if line.contains(&format!("Device: {device}")) {
+            return name;
+        }
+    }
+    None
+}
+
+fn current_dns(service: &str) -> std::result::Result<Vec<String>, String> {
+    let output = networksetup(&["-getdnsservers", service])?;
+    Ok(output
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_string)
+        .collect())
+}
+
+/// 将系统 DNS 改为 target，并返回还原用的句柄。
+pub fn set_dns(interface: u32, target: Ipv4Addr) -> std::result::Result<DnsGuard, String> {
+    let device = interface_name(interface).ok_or_else(|| format!("interface {interface} has no name"))?;
+    let service = service_for_device(&device).ok_or_else(|| format!("no network service uses {device}"))?;
+    let original = current_dns(&service)?;
+    networksetup(&["-setdnsservers", &service, &target.to_string()])?;
+    flush_dns();
+    Ok(DnsGuard { service, original })
 }

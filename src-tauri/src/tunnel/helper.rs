@@ -5,7 +5,7 @@
 
 use std::fmt::Display;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -48,10 +48,10 @@ pub struct Link {
 }
 
 /// 建网卡并加路由，需授权，拒绝时以 Cancelled 失败。
-pub async fn open(routes: Vec<Cidr>) -> Result<Link> {
+pub async fn open(routes: Vec<Cidr>, server: IpAddr, dns: Option<Ipv4Addr>) -> Result<Link> {
     let mut stream = os::connect_helper().await?;
 
-    let setup = Setup { mtu: MTU, routes };
+    let setup = Setup { mtu: MTU, routes, server: Some(server), dns };
     write_json(&mut stream, &setup).await?;
     let ready = tokio::time::timeout(READY_TIMEOUT, read_json::<_, Ready>(&mut stream)).await;
     let failed = |detail: &str| AppError::msg(format!("{}{detail}", tr("网络配置失败：", "Network setup failed: ")));
@@ -69,7 +69,12 @@ pub async fn open(routes: Vec<Cidr>) -> Result<Link> {
         let what = tr("路由被其他 VPN 或代理占用，部分流量不经隧道（", "Routes are held by another VPN or proxy; some traffic will bypass the tunnel (");
         format!("{what}{interface}{}", tr("）", ")"))
     });
-    let warnings: Vec<String> = skipped_warning(&device.skipped).into_iter().chain(intruder).collect();
+    let warnings: Vec<String> = skipped_warning(&device.skipped)
+        .into_iter()
+        .chain(intruder)
+        .chain((!device.ipv6_blocked).then(|| tr("未能屏蔽 IPv6，IPv6 流量可能绕过隧道", "IPv6 could not be blocked, so IPv6 traffic may bypass the tunnel").to_string()))
+        .chain((setup.dns.is_some() && !device.dns_set).then(|| tr("未能修改系统 DNS，DNS 仍使用原设置", "Could not change the system DNS, so the original resolver stays in use").to_string()))
+        .collect();
     let warning = (!warnings.is_empty()).then(|| warnings.join(tr("；", "; ")));
     Ok(Link { device: device.name, warning, stream })
 }
@@ -125,17 +130,21 @@ async fn serve(address: &str) -> io::Result<()> {
     let mut stream = os::connect(address).await?;
     let setup = tokio::time::timeout(SETUP_TIMEOUT, read_json::<_, Setup>(&mut stream)).await??;
 
-    let (takeover, device, described) = match check(&setup).and_then(|()| bring_up(&setup)) {
+    let (takeover, device, described, dns) = match check(&setup).and_then(|()| bring_up(&setup)) {
         Ok(up) => up,
         Err(error) => return write_json(&mut stream, &Ready::Error(error)).await,
     };
     let result = match write_json(&mut stream, &Ready::Device(described)).await {
-        Ok(()) => pump(&device, &mut stream).await,
+        Ok(()) => tokio::select! {
+            result = pump(&device, &mut stream) => result,
+            _ = os::terminated() => Ok(()),
+        },
         Err(e) => Err(e),
     };
-    // 先撤网卡（路由随之消失），再还原接管的路由。
+    // 先撤网卡（路由随之消失），再还原接管的路由与系统 DNS。
     drop(device);
     drop(takeover);
+    drop(dns);
     // 最后关闭连接，表示一切已还原。
     drop(stream);
     result
@@ -157,7 +166,7 @@ fn check(setup: &Setup) -> std::result::Result<(), String> {
 }
 
 /// 建网卡并加路由；返回的接管记录须在撤网卡后还原。
-fn bring_up(setup: &Setup) -> std::result::Result<(Takeover, AsyncDevice, Device), String> {
+fn bring_up(setup: &Setup) -> std::result::Result<(Takeover, AsyncDevice, Device, Option<os::DnsGuard>), String> {
     let builder = os::configure(DeviceBuilder::new().ipv4(TUN_ADDR, TUN_PREFIX, None).mtu(setup.mtu))?;
     let device = builder.build_async().map_err(|e| format!("create the network interface: {e}"))?;
     let name = device.name().map_err(|e| format!("name the network interface: {e}"))?;
@@ -166,6 +175,14 @@ fn bring_up(setup: &Setup) -> std::result::Result<(Takeover, AsyncDevice, Device
     // 与本地网络重叠的网段需接管直连路由；本地网络由助手自行查询，不信任主进程。
     let local = table::local();
     let mut takeover = Takeover::prepare(&local, &setup.routes);
+    // 隧道只转发 IPv4，开启期间屏蔽非本地 IPv6 出口，避免 IPv6 绕过隧道；失败时继续但不屏蔽。
+    let ipv6_blocked = setup.server.is_some_and(|server| takeover.block_ipv6(index, server).is_ok());
+    // 系统 DNS 改为远端解析器；失败不阻止隧道开启，由主进程提示。
+    let dns = setup.dns.and_then(|target| {
+        let uplink = local.lans.iter().find(|lan| lan.uplink).or_else(|| local.lans.first())?;
+        os::set_dns(uplink.interface, target).ok()
+    });
+    let dns_set = dns.is_some();
     // 个别路由失败不致命，记录后由主进程提示；全部失败才报错。
     let mut skipped = Vec::new();
     let mut last = None;
@@ -181,7 +198,7 @@ fn bring_up(setup: &Setup) -> std::result::Result<(Takeover, AsyncDevice, Device
         drop(device);
         return Err(format!("add routes: {error}"));
     }
-    Ok((takeover, device, Device { name, index, skipped }))
+    Ok((takeover, device, Device { name, index, skipped, ipv6_blocked, dns_set }, dns))
 }
 
 /// 搬运 IP 包，直到收尾请求、断开或收到终止信号。
@@ -197,6 +214,10 @@ where
             let n = device.recv(&mut frame[2..]).await?;
             // 空消息表示收尾，不能发送。
             let Some(len) = u16::try_from(n).ok().filter(|len| *len > 0) else { continue };
+            // 被屏蔽的 IPv6 流量被路由到本网卡，直接丢弃，不交给仅支持 IPv4 的主进程。
+            if frame[2] >> 4 == 6 {
+                continue;
+            }
             frame[..2].copy_from_slice(&len.to_be_bytes());
             writer.write_all(&frame[..2 + n]).await?;
         }

@@ -5,6 +5,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
+use std::process::Command;
 
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions};
 use tun_rs::DeviceBuilder;
@@ -154,5 +155,56 @@ pub fn configure(builder: DeviceBuilder) -> std::result::Result<DeviceBuilder, S
     let dir = exe.parent().ok_or("the program has no directory")?;
     let library = [dir.join(WINTUN), dir.join("resources").join(WINTUN)].into_iter().find(|path| path.is_file());
     let library = library.ok_or_else(|| format!("{WINTUN} is missing next to the program"))?;
-    Ok(builder.name(ADAPTER).wintun_file(library.to_string_lossy().into_owned()))
+    // 配置 IPv6 地址：Windows 没有拒绝路由，屏蔽的 IPv6 经网卡路由进来后由助手丢弃。
+    Ok(builder
+        .name(ADAPTER)
+        .wintun_file(library.to_string_lossy().into_owned())
+        .ipv6(super::TUN_V6_ADDR, super::TUN_V6_PREFIX))
+}
+
+// ---- 系统 DNS（隧道期间指向远端解析器） ----
+
+/// 修改前的 DNS 配置；离开作用域时还原。
+pub struct DnsGuard {
+    index: u32,
+    original: Vec<String>,
+}
+
+impl Drop for DnsGuard {
+    fn drop(&mut self) {
+        let script = if self.original.is_empty() {
+            format!("Set-DnsClientServerAddress -InterfaceIndex {} -ResetServerAddresses", self.index)
+        } else {
+            let servers = self.original.iter().map(|ip| format!("'{ip}'")).collect::<Vec<_>>().join(",");
+            format!("Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @({servers})", self.index)
+        };
+        let _ = powershell(&script);
+    }
+}
+
+fn powershell(script: &str) -> std::result::Result<String, String> {
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map_err(|e| format!("powershell: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(detail.trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// 将默认路由网卡的系统 DNS 改为 target，并返回还原用的句柄。
+pub fn set_dns(_interface: u32, target: Ipv4Addr) -> std::result::Result<DnsGuard, String> {
+    let query = "$route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; \
+                 if (-not $route) { exit 1 }; \
+                 Write-Output $route.InterfaceIndex; \
+                 Get-DnsClientServerAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ }";
+    let output = powershell(query)?;
+    let mut lines = output.lines().map(str::trim).filter(|line| !line.is_empty());
+    let index: u32 = lines.next().and_then(|line| line.parse().ok()).ok_or_else(|| "no default route interface".to_string())?;
+    let original: Vec<String> = lines.filter(|line| line.parse::<Ipv4Addr>().is_ok()).map(str::to_string).collect();
+    let script = format!("Set-DnsClientServerAddress -InterfaceIndex {index} -ServerAddresses @('{target}')");
+    powershell(&script)?;
+    Ok(DnsGuard { index, original })
 }

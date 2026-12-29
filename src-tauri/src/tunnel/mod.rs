@@ -1,8 +1,10 @@
 //! TUN 模式：类似 VPN，本机流量经 SSH 服务器转发。
 //!
 //! 虚拟网卡 + 路由把流量引入，用户态协议栈还原 TCP 连接，每条连接开一个 direct-tcpip 通道。
-//! 仅支持 IPv4 TCP（及 DNS）；服务器端无需 root 或安装任何东西。
-//! 只改动网卡和路由（及 macOS 接管本地网络时的两处路由，见 `route::table::Takeover`），关闭时全部还原。
+//! 仅支持 IPv4 TCP（及 DNS）；服务器端无需 root 或安装任何东西。开启期间屏蔽非本地 IPv6 出口，
+//! 避免 IPv6 绕过隧道。DNS 查询经隧道转给远端系统 DNS 解析器，并把系统 DNS 临时改为该解析器，
+//! 关闭时还原。
+//! 其余只改动网卡和路由（及 macOS 接管本地网络时的两处路由，见 `route::table::Takeover`），关闭时全部还原。
 //!
 //! - 本文件：开关、状态与前端命令。
 //! - `route.rs`：分流规则与路由表。
@@ -26,6 +28,7 @@ mod os;
 #[path = "windows.rs"]
 mod os;
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +54,11 @@ pub const MTU: u16 = 9000;
 /// 网卡地址，取自测试保留网段。
 pub const TUN_ADDR: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 253);
 pub const TUN_PREFIX: u8 = 30;
+/// Windows 网卡 IPv6 地址（仅用于把被屏蔽的 IPv6 路由到网卡后丢弃，文档保留网段）。
+#[cfg(windows)]
+pub const TUN_V6_ADDR: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1);
+#[cfg(windows)]
+pub const TUN_V6_PREFIX: u8 = 126;
 /// 路由条数上限。
 pub const MAX_ROUTES: usize = 1024;
 
@@ -62,6 +70,8 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 探测远端 DNS 的超时。
 const RESOLVER_TIMEOUT: Duration = Duration::from_secs(3);
+/// 读取远端 DNS 配置的超时。
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod helper {
@@ -73,7 +83,7 @@ mod helper {
         pub stream: tokio::io::DuplexStream,
     }
 
-    pub async fn open(_routes: Vec<Cidr>) -> Result<Link> {
+    pub async fn open(_routes: Vec<Cidr>, _server: IpAddr, _dns: Option<Ipv4Addr>) -> Result<Link> {
         Err(AppError::msg(tr("当前系统暂不支持隧道", "The tunnel is not supported on this system")))
     }
 }
@@ -148,31 +158,118 @@ fn resolvers() -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
-/// 被隧道顺带接管（非用户明确指定）的本地 DNS 服务器。
-fn swept_resolvers(resolvers: &[Ipv4Addr], explicit: &Rules, routes: &[Cidr], local: &Local) -> Vec<Ipv4Addr> {
-    let swept = |ip: &Ipv4Addr| {
-        let named = explicit.ruling(&Cidr::host(*ip)).is_some_and(|rule| rule.via == Via::Tunnel);
-        local.on_lan(*ip) && routes.iter().any(|net| net.contains(*ip)) && !named
+/// 本地解析器的隧道转发目标。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DnsForward {
+    /// 远端实际连接并查询的 DNS 服务器。
+    remote: Ipv4Addr,
+    /// 该本地解析器原本不在隧道路由内：非 53 端口仍走本地直连，避免路由器管理页等失效。
+    local: bool,
+}
+
+type DnsForwards = HashMap<Ipv4Addr, DnsForward>;
+
+struct DnsPlan {
+    forwards: DnsForwards,
+    /// 远端没有可用解析器，保持直连的本地解析器。
+    direct: Vec<Ipv4Addr>,
+    /// 原本不在隧道路由内、需要单独加主机路由的解析器。
+    routes: Vec<Cidr>,
+    /// 远端可达且可设为系统 DNS 的解析器；用于让系统 DNS 与实际查询的服务器一致。
+    system: Option<Ipv4Addr>,
+}
+
+/// 需要接管转发的本机解析器：排除永不进隧道的地址（回环、链路本地、本机地址、服务器）
+/// 以及被规则明确设为直连的地址。
+fn dns_candidates(resolvers: &[Ipv4Addr], explicit: &Rules, never: &[Cidr], local: &Local) -> Vec<Ipv4Addr> {
+    let mut list: Vec<Ipv4Addr> = resolvers
+        .iter()
+        .copied()
+        .filter(|ip| {
+            let host = Cidr::host(*ip);
+            !never.iter().any(|hole| hole.contains(*ip))
+                && !local.lans.iter().any(|lan| lan.addr == *ip)
+                && explicit.ruling(&host).map_or(true, |rule| rule.via != Via::Direct)
+        })
+        .collect();
+    list.sort();
+    list.dedup();
+    list
+}
+
+/// 从 resolv.conf 文本提取 IPv4 nameserver。
+fn nameservers(text: &str) -> Vec<Ipv4Addr> {
+    let server = |line: &str| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some("nameserver")).then(|| words.next()?.parse().ok()).flatten()
     };
-    let mut swept: Vec<Ipv4Addr> = resolvers.iter().copied().filter(swept).collect();
-    swept.sort();
-    swept.dedup();
-    swept
+    text.lines().filter_map(server).collect()
 }
 
-/// 本地 DNS 常为路由器，进隧道后由远端同地址应答；远端答不上的返回出来留在本地，避免无法解析。
-async fn stranded_resolvers(session: &Session, swept: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
-    let answers = |ip: Ipv4Addr| async move { matches!(probe(session, &ip.to_string(), stack::DNS_PORT, RESOLVER_TIMEOUT).await, Some(Ok(()))) };
-    let answered = futures::future::join_all(swept.iter().map(|ip| answers(*ip))).await;
-    swept.into_iter().zip(answered).filter(|(_, answered)| !answered).map(|(ip, _)| ip).collect()
+/// 提取文本中的 IPv4 地址。
+fn addresses(text: &str) -> Vec<Ipv4Addr> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.')).filter_map(|token| token.parse().ok()).collect()
 }
 
-fn stranded_warning(stranded: &[Ipv4Addr]) -> Option<String> {
-    if stranded.is_empty() {
+/// 读取远端系统配置的 IPv4 DNS 服务器；读取失败返回空。
+async fn remote_resolvers(session: &Session) -> Vec<Ipv4Addr> {
+    let windows = crate::sftp::is_windows_session(session).await;
+    let command = if windows {
+        r#"powershell -NoProfile -Command "(Get-DnsClientServerAddress -AddressFamily IPv4).ServerAddresses""#
+    } else {
+        "cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null"
+    };
+    let Ok(Ok(output)) = tokio::time::timeout(DISCOVER_TIMEOUT, session.exec(command)).await else {
+        return Vec::new();
+    };
+    let list = if windows { addresses(&output.stdout) } else { nameservers(&output.stdout) };
+    let mut unique = Vec::new();
+    for ip in list {
+        if !unique.contains(&ip) {
+            unique.push(ip);
+        }
+    }
+    unique
+}
+
+async fn answers_dns(session: &Session, ip: Ipv4Addr) -> bool {
+    matches!(probe(session, &ip.to_string(), stack::DNS_PORT, RESOLVER_TIMEOUT).await, Some(Ok(())))
+}
+
+/// 读取远端 DNS 配置并选定一个可达的解析器，本机解析器的查询都经隧道转给它；
+/// 远端没有可用解析器时保持直连并报告。原本不在隧道路由内的解析器需要额外的主机路由。
+async fn plan_dns(session: &Session, resolvers: &[Ipv4Addr], explicit: &Rules, never: &[Cidr], planned: &[Cidr], local: &Local) -> DnsPlan {
+    let candidates = dns_candidates(resolvers, explicit, never, local);
+    let mut plan = DnsPlan { forwards: HashMap::new(), direct: Vec::new(), routes: Vec::new(), system: None };
+    if candidates.is_empty() {
+        return plan;
+    }
+    let remote = remote_resolvers(session).await;
+    let reachable = futures::future::join_all(remote.iter().map(|ip| answers_dns(session, *ip))).await;
+    let reachable: Vec<Ipv4Addr> = remote.into_iter().zip(reachable).filter_map(|(ip, ok)| ok.then_some(ip)).collect();
+    let Some(target) = reachable.first().copied() else {
+        plan.direct = candidates;
+        return plan;
+    };
+    // 回环、链路本地、服务器和本机地址不能作为本机系统 DNS，否则查询会打回本机或切断 SSH。
+    let usable = |ip: Ipv4Addr| ip.octets()[0] != 0 && !never.iter().any(|hole| hole.contains(ip));
+    plan.system = reachable.into_iter().find(|ip| usable(*ip));
+    for ip in candidates {
+        let covered = planned.iter().any(|net| net.contains(ip));
+        if !covered {
+            plan.routes.push(Cidr::host(ip));
+        }
+        plan.forwards.insert(ip, DnsForward { remote: target, local: !covered });
+    }
+    plan
+}
+
+fn direct_warning(direct: &[Ipv4Addr]) -> Option<String> {
+    if direct.is_empty() {
         return None;
     }
-    let list: Vec<String> = stranded.iter().map(Ipv4Addr::to_string).collect();
-    let what = tr("本机的 DNS 服务器在远端无应答，保持直连：", "This computer's DNS server does not answer at the far end and stays direct: ");
+    let list: Vec<String> = direct.iter().map(Ipv4Addr::to_string).collect();
+    let what = tr("远端 DNS 不可用，本机 DNS 保持直连：", "The remote DNS resolver is unavailable, so local DNS stays direct: ");
     Some(format!("{what}{}", list.join(tr("、", ", "))))
 }
 
@@ -262,10 +359,22 @@ impl Manager {
 }
 
 /// 每条连接用当前 SSH 连接开一个 direct-tcpip 通道。
-fn ssh_dialer(slot: Arc<RwLock<Option<Arc<Session>>>>) -> Dialer {
+/// DNS 查询改发往远端解析器；被接管的本地解析器上非 53 端口的连接仍直连本地。
+fn ssh_dialer(slot: Arc<RwLock<Option<Arc<Session>>>>, forwards: Arc<DnsForwards>) -> Dialer {
     Arc::new(move |host, port, from| {
         let session = slot.read().clone();
+        let forwards = forwards.clone();
         Box::pin(async move {
+            let mut host = host;
+            if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                if let Some(forward) = forwards.get(&ip) {
+                    if port == stack::DNS_PORT {
+                        host = forward.remote.to_string();
+                    } else if forward.local {
+                        return Ok(Box::new(tokio::net::TcpStream::connect((ip, port)).await?) as Conn);
+                    }
+                }
+            }
             let session = session.ok_or(io::ErrorKind::NotConnected)?;
             let opening = session.handle.channel_open_direct_tcpip(host, u32::from(port), from.ip().to_string(), u32::from(from.port()));
             Ok(Box::new(opening.await.map_err(io::Error::other)?.into_stream()) as Conn)
@@ -424,15 +533,27 @@ pub async fn tunnel_start(app: AppHandle, state: State<'_, AppState>, session_id
     let rules = config.rules(&explicit, &local);
     let mut never = route::never(server, &local);
     let mut planned = routes(&rules, &never, &local)?;
-    // 两项探测互不相关，并发进行。
-    let swept = swept_resolvers(&resolvers(), &explicit, &planned, &local);
-    let (before, stranded) = tokio::join!(probe_server(&session), stranded_resolvers(&session, swept));
+    // 探测与读取远端 DNS 并发进行。
+    let local_resolvers = resolvers();
+    let (before, mut dns) = tokio::join!(probe_server(&session), plan_dns(&session, &local_resolvers, &explicit, &never, &planned, &local));
     check_forwarding(&before)?;
-    if !stranded.is_empty() {
-        never.extend(stranded.iter().copied().map(Cidr::host));
+    if dns.direct.iter().any(|ip| planned.iter().any(|net| net.contains(*ip))) {
+        never.extend(dns.direct.iter().copied().map(Cidr::host));
         planned = routes(&rules, &never, &local)?;
     }
-    let mut link = helper::open(planned).await?;
+    // 接管原本直连的解析器需要额外的主机路由；已覆盖时不重复。
+    for host in dns.routes.drain(..) {
+        if !planned.iter().any(|net| net.contains(host.addr)) {
+            planned.push(host);
+        }
+    }
+    // 系统 DNS 改为远端解析器后，其查询也须经隧道，否则会直连远端可能不可达的地址。
+    if let Some(system) = dns.system {
+        if !planned.iter().any(|net| net.contains(system)) {
+            planned.push(Cidr::host(system));
+        }
+    }
+    let mut link = helper::open(planned, server, dns.system).await?;
 
     // 改路由后承载连接可能断开（接管本地路由时尤甚），此时撤销并报错；改路由前就不应答的不验证。
     if answered(&before) && !answered(&probe_server(&session).await) {
@@ -443,11 +564,11 @@ pub async fn tunnel_start(app: AppHandle, state: State<'_, AppState>, session_id
             "The connection to the server broke once the tunnel was up, so it was taken down. Try again with “Local Network” set to direct",
         )));
     }
-    let warnings: Vec<String> = link.warning.take().into_iter().chain(stranded_warning(&stranded)).collect();
+    let warnings: Vec<String> = link.warning.take().into_iter().chain(direct_warning(&dns.direct)).collect();
     let warning = (!warnings.is_empty()).then(|| warnings.join(tr("；", "; ")));
 
     let slot = Arc::new(RwLock::new(Some(session)));
-    let tunnel = Arc::new(Tunnel::new(ssh_dialer(slot.clone())));
+    let tunnel = Arc::new(Tunnel::new(ssh_dialer(slot.clone(), Arc::new(dns.forwards))));
     let core = Arc::new(Core { device: link.device, server, warning, session: slot, tunnel });
     let status = core.current();
 
@@ -492,4 +613,53 @@ pub async fn tunnel_stop(state: State<'_, AppState>) -> Result<()> {
 #[tauri::command]
 pub fn tunnel_status(state: State<'_, AppState>) -> Option<Status> {
     state.tunnel.active.lock().as_ref().map(|active| active.core.current())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nameservers_and_addresses() {
+        let conf = "# comment\nnameserver 192.168.1.1\nsearch lan\nnameserver 10.0.0.53\nnameserver fe80::1\n";
+        assert_eq!(nameservers(conf), vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(10, 0, 0, 53)]);
+        assert_eq!(addresses("192.168.1.1\r\n223.5.5.5\r\n"), vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(223, 5, 5, 5)]);
+    }
+
+    #[test]
+    fn dns_candidates_skip_local_and_explicit_direct() {
+        let server = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let local = Local::default();
+        let never = route::never(server, &local);
+        let explicit = Rules { default: Via::Tunnel, list: Vec::new() };
+        let resolvers = [
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(127, 0, 0, 53),
+            Ipv4Addr::new(203, 0, 113, 10),
+        ];
+        assert_eq!(
+            dns_candidates(&resolvers, &explicit, &never, &local),
+            vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(192, 168, 1, 1)]
+        );
+        // 规则明确直连的解析器不接管。
+        let direct = Rules {
+            default: Via::Tunnel,
+            list: vec![Rule { net: "192.168.1.0/24".parse().unwrap(), via: Via::Direct }],
+        };
+        assert_eq!(dns_candidates(&resolvers, &direct, &never, &local), vec![Ipv4Addr::new(8, 8, 8, 8)]);
+        // 本机自己的地址不接管。
+        let own = Local {
+            lans: vec![route::Lan {
+                interface: 1,
+                addr: Ipv4Addr::new(192, 168, 1, 5),
+                net: "192.168.1.0/24".parse().unwrap(),
+                uplink: true,
+            }],
+            pinned: Vec::new(),
+        };
+        let never = route::never(server, &own);
+        let resolvers = [Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(192, 168, 1, 1)];
+        assert_eq!(dns_candidates(&resolvers, &explicit, &never, &own), vec![Ipv4Addr::new(192, 168, 1, 1)]);
+    }
 }

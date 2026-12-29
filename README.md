@@ -78,8 +78,12 @@ copies can no longer be updated.
 - **Tunnel**: needs administrator permission to start. The elevated helper only creates a virtual
   network interface and routes, which are removed when the tunnel is turned off or Shell Xplore quits; the
   SSH connection and credentials stay in the unprivileged main process.
-  - Forwards IPv4 TCP only, with DNS queries sent over TCP; other UDP and ICMP are dropped, IPv6
-    bypasses the tunnel, and DNS settings are not changed.
+  - Forwards IPv4 TCP only; DNS queries (UDP/TCP 53) are sent over the tunnel as TCP to the remote
+    system DNS resolver, falling back to the local resolver with a warning when none is reachable;
+    while the tunnel is on, the system DNS is temporarily pointed at that remote resolver (restored
+    on turn-off) so the configured DNS matches the resolver actually in use; other UDP and ICMP are
+    dropped. While the tunnel is on, non-local IPv6 is blocked (loopback, link-local and local
+    networks stay reachable) so IPv6 cannot bypass the tunnel.
   - The most specific rule wins, and "Everything Else" covers what no rule matches. Where a
     tunnelled network overlaps the network this computer is on (both sides using 192.168.1.0/24,
     say), the tunnel takes over the local routes and those addresses lead to the far end; setting
