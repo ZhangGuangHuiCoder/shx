@@ -176,10 +176,11 @@ function start() {
 }
 
 // 开启成功后自动关窗；失败或取消则留在窗内处理。
+// 只处理本次在窗内从“启动中”变为“运行中”；从菜单打开已运行的隧道不能误关。
 watch(
   () => run.value?.phase,
-  (phase) => {
-    if (phase === "running") tunnelDialog.open = false;
+  (phase, previous) => {
+    if (phase === "running" && previous === "starting") tunnelDialog.open = false;
   },
 );
 </script>

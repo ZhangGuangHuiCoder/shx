@@ -7,7 +7,8 @@ import UiCheckbox from "@/shared/ui-kit/UiCheckbox.vue";
 import ViaSwitch from "@/features/tunnel/ViaSwitch.vue";
 import { dim, line, well } from "@/shared/ui-kit/styles";
 
-const card = "flex h-10 items-center gap-2 rounded-xl border border-zinc-900/10 bg-white/70 pr-2 pl-3 shadow-xs dark:border-white/10 dark:bg-white/5";
+// 左右内边距相同，与左侧图标、右侧走向切换对称。
+const card = "flex h-10 items-center gap-2 rounded-xl border border-zinc-900/10 bg-white/70 px-3 shadow-xs dark:border-white/10 dark:bg-white/5";
 
 defineProps<{
   lan: { enabled: boolean; via: TunnelVia };
@@ -30,8 +31,6 @@ const emit = defineEmits<{
         <span :class="[dim, 'truncate text-xs', localNets.length && 'font-mono']">{{ localNets.length ? localNets.join(t("common.listSeparator")) : t("tunnel.lanHint") }}</span>
       </div>
       <ViaSwitch :class="!lan.enabled && 'opacity-50'" :model-value="lan.via" @update:model-value="(via: TunnelVia) => emit('update:lan', { ...lan, via })" />
-      <!-- 占位对齐用户规则的删除按钮。 -->
-      <span class="w-6 shrink-0" aria-hidden="true" />
     </div>
     <!-- 兜底规则，只能改走向。 -->
     <div :class="card">
@@ -41,7 +40,6 @@ const emit = defineEmits<{
         <span :class="[dim, 'truncate text-xs']">{{ t("tunnel.fallbackHint") }}</span>
       </div>
       <ViaSwitch :model-value="fallback" @update:model-value="(via: TunnelVia) => emit('update:fallback', via)" />
-      <span class="w-6 shrink-0" aria-hidden="true" />
     </div>
   </div>
 </template>
